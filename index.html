@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Глубинный мир — акустический тест</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+    body { margin: 0; background:#0b1220; color:#e7eefc; }
+    .wrap { max-width: 760px; margin: 0 auto; padding: 16px; }
+    .card { background:#101a33; border:1px solid rgba(255,255,255,.08); border-radius: 14px; padding: 14px; box-shadow: 0 6px 18px rgba(0,0,0,.25); }
+    h1 { font-size: 18px; margin: 0 0 10px; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; }
+    button {
+      appearance:none; border:0; border-radius:12px; padding:12px 14px;
+      background:#2a6bff; color:white; font-weight:700; cursor:pointer;
+    }
+    button.secondary { background:#223055; }
+    button:disabled { opacity:.55; cursor:not-allowed; }
+    .grid { display:grid; grid-template-columns: 1fr 1fr; gap:10px; margin-top:12px; }
+    .kpi { padding:12px; border-radius:12px; background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.08); }
+    .kpi .label { font-size: 12px; opacity:.8; margin-bottom: 4px; }
+    .kpi .val { font-size: 28px; font-weight: 800; letter-spacing:.2px; }
+    .kpi .sub { font-size: 12px; opacity:.8; margin-top: 6px; }
+    .status { margin-top:10px; font-size: 13px; line-height:1.35; opacity:.9; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .small { font-size: 12px; opacity:.85; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.12); margin-right:6px; }
+    .warn { color:#ffd08a; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Глубинный мир — измерение (эксперимент)</h1>
+
+      <div class="row">
+        <button id="btnStart">▶ Старт</button>
+        <button id="btnStop" class="secondary" disabled>■ Стоп</button>
+        <button id="btnPing" class="secondary" disabled>Пинг (1 раз)</button>
+      </div>
+
+      <div class="grid">
+        <div class="kpi">
+          <div class="label">До поверхности воды (по воздуху)</div>
+          <div class="val"><span id="distWater">—</span> <span class="small">м</span></div>
+          <div class="sub">Оценка по первому “водному” пику</div>
+        </div>
+
+        <div class="kpi">
+          <div class="label">Глубина воды (от поверхности до дна)</div>
+          <div class="val"><span id="depth">—</span> <span class="small">м</span></div>
+          <div class="sub">Пик-кандидат позже поверхности</div>
+        </div>
+      </div>
+
+      <div class="status" id="status">
+        <span class="pill">Подсказка</span>
+        Громкость телефона — на максимум. В идеале: меньше ветра/шума, телефон держать стабильно, динамик направить в сторону воды.
+      </div>
+
+      <div class="status small warn">
+        ⚠️ В браузере и на телефоне часто есть шумодав/AGC. Я попросил отключить их (echoCancellation/noiseSuppression/autoGainControl),
+        но устройство может всё равно вмешиваться. Если “дно” не ловится — это ожидаемо при 10 м до воды и 15–20 м глубине.
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  // ---- Физика (приближения) ----
+  const V_AIR = 343.0;     // м/с
+  const V_WATER = 1480.0;  // м/с (примерно; реальная зависит от температуры/солёности)
+
+  // ---- Сигнал ----
+  const CHIRP_F0 = 1200;     // Гц
+  const CHIRP_F1 = 4500;     // Гц
+  const CHIRP_MS = 50;       // мс
+  const REC_MS = 450;        // мс записи после пинга
+  const PRE_MS = 30;         // мс "до" пинга (для буфера)
+  const DECIMATE = 4;        // уменьшаем частоту дискретизации для корреляции
+
+  // Окна поиска (время после старта записи, мс)
+  const WATER_WIN_MS = [20, 140];    // где ожидаем поверхность (эхо от воды)
+  const BOTTOM_WIN_MS = [60, 260];   // где ожидаем дно (если вообще появится)
+
+  // Порог "похоже на сигнал" (корреляция)
+  const MIN_PEAK = 0.12;        // ниже — считаем, что сигнала нет
+  const BOTTOM_REL = 0.55;      // дно должно быть хотя бы X от пика поверхности (очень условно)
+
+  // ---- UI ----
+  const $ = (id) => document.getElementById(id);
+  const btnStart = $("btnStart");
+  const btnStop  = $("btnStop");
+  const btnPing  = $("btnPing");
+  const elDistWater = $("distWater");
+  const elDepth = $("depth");
+  const elStatus = $("status");
+
+  // ---- Audio state ----
+  let ctx = null;
+  let stream = null;
+  let workletNode = null;
+  let sourceNode = null;
+  let capturing = false;
+
+  // PCM буфер (Float32)
+  let pcm = [];
+  let pcmLen = 0;
+  let pcmNeed = 0;
+
+  function setStatus(html) { elStatus.innerHTML = html; }
+
+  function format1(x) {
+    if (!Number.isFinite(x)) return "—";
+    return x.toFixed(1);
+  }
+
+  function hann(n, N) {
+    // Hann window
+    return 0.5 * (1 - Math.cos(2 * Math.PI * n / (N - 1)));
+  }
+
+  function makeChirpBuffer(sampleRate) {
+    const chirpSamples = Math.round(sampleRate * (CHIRP_MS / 1000));
+    const buf = new Float32Array(chirpSamples);
+
+    // Линейный чирп по фазе
+    const T = chirpSamples / sampleRate;
+    const k = (CHIRP_F1 - CHIRP_F0) / T;
+
+    for (let i = 0; i < chirpSamples; i++) {
+      const t = i / sampleRate;
+      // phase = 2π( f0 t + 0.5 k t^2 )
+      const phase = 2 * Math.PI * (CHIRP_F0 * t + 0.5 * k * t * t);
+      const w = hann(i, chirpSamples);
+      buf[i] = Math.sin(phase) * w * 0.98; // 0.98 чтобы не клиппить
+    }
+    return buf;
+  }
+
+  function decimateByN(x, n) {
+    const m = Math.floor(x.length / n);
+    const y = new Float32Array(m);
+    for (let i = 0; i < m; i++) {
+      let s = 0;
+      const base = i * n;
+      for (let k = 0; k < n; k++) s += x[base + k];
+      y[i] = s / n;
+    }
+    return y;
+  }
+
+  function meanAndNorm(x) {
+    let sum = 0;
+    for (let i = 0; i < x.length; i++) sum += x[i];
+    const mu = sum / x.length;
+    let ss = 0;
+    for (let i = 0; i < x.length; i++) {
+      const d = x[i] - mu;
+      ss += d * d;
+    }
+    const norm = Math.sqrt(ss) + 1e-12;
+    return { mu, norm };
+  }
+
+  // Нормированная корреляция: corr[lag] = dot( (y-lagSegMean), (tpl-tplMean) ) / (||seg|| * ||tpl||)
+  function correlateNormalized(y, tpl, maxLag) {
+    const N = y.length;
+    const M = tpl.length;
+
+    const tplStats = meanAndNorm(tpl);
+    const tplMu = tplStats.mu;
+    const tplNorm = tplStats.norm;
+
+    const corr = new Float32Array(maxLag + 1);
+
+    // предварительно центрируем шаблон
+    const tplC = new Float32Array(M);
+    for (let i = 0; i < M; i++) tplC[i] = tpl[i] - tplMu;
+
+    for (let lag = 0; lag <= maxLag; lag++) {
+      if (lag + M > N) break;
+
+      // mean сегмента
+      let sum = 0;
+      for (let i = 0; i < M; i++) sum += y[lag + i];
+      const mu = sum / M;
+
+      // dot и norm сегмента
+      let dot = 0;
+      let ss = 0;
+      for (let i = 0; i < M; i++) {
+        const v = y[lag + i] - mu;
+        dot += v * tplC[i];
+        ss += v * v;
+      }
+      const segNorm = Math.sqrt(ss) + 1e-12;
+
+      corr[lag] = dot / (segNorm * tplNorm);
+    }
+    return corr;
+  }
+
+  function findPeakInWindow(corr, sr, winMs) {
+    const i0 = Math.max(0, Math.floor((winMs[0] / 1000) * sr));
+    const i1 = Math.min(corr.length - 1, Math.floor((winMs[1] / 1000) * sr));
+    let bestI = -1;
+    let bestV = -1e9;
+    for (let i = i0; i <= i1; i++) {
+      const v = corr[i];
+      if (v > bestV) { bestV = v; bestI = i; }
+    }
+    return { index: bestI, value: bestV };
+  }
+
+  function msFromIndex(i, sr) { return (i / sr) * 1000; }
+
+  function estimateDistances(peakWater, peakBottom, srCorr) {
+    // peakWater: lag в отсчётах (после decimate!)
+    // До воды: d = (t * V_AIR) / 2
+    const tWater = peakWater.index / srCorr; // секунд
+    const distToWater = (tWater * V_AIR) / 2;
+
+    // Глубина: предполагаем, что bottom-time включает то же время воздуха + время воды.
+    // Тогда depth = ((tBottom - tWater) * V_WATER) / 2
+    let depth = NaN;
+    if (peakBottom && peakBottom.index > peakWater.index) {
+      const tBottom = peakBottom.index / srCorr;
+      const dt = tBottom - tWater;
+      if (dt > 0) depth = (dt * V_WATER) / 2;
+    }
+    return { distToWater, depth, tWaterMs: tWater * 1000 };
+  }
+
+  async function ensureAudio() {
+    if (ctx) return;
+
+    // Создаём AudioContext по клику (требование браузеров)
+    ctx = new (window.AudioContext || window.webkitAudioContext)({
+      sampleRate: 48000
+    });
+
+    // Запрашиваем микрофон: пытаемся отключить обработки
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 1
+      },
+      video: false
+    });
+
+    const workletCode = `
+      class CaptureProcessor extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.enabled = false;
+          this.port.onmessage = (e) => {
+            if (e.data && typeof e.data.enabled === 'boolean') this.enabled = e.data.enabled;
+          };
+        }
+        process(inputs) {
+          if (!this.enabled) return true;
+          const input = inputs[0];
+          if (!input || !input[0]) return true;
+          const ch0 = input[0];
+          // отправляем копию буфера
+          this.port.postMessage(ch0.slice(0));
+          return true;
+        }
+      }
+      registerProcessor('capture-processor', CaptureProcessor);
+    `;
+    const blob = new Blob([workletCode], { type: "application/javascript" });
+    const url = URL.createObjectURL(blob);
+    await ctx.audioWorklet.addModule(url);
+    URL.revokeObjectURL(url);
+
+    sourceNode = ctx.createMediaStreamSource(stream);
+    workletNode = new AudioWorkletNode(ctx, 'capture-processor');
+
+    // Подключаем в ноль (чтобы не было слышно микрофона)
+    const zero = ctx.createGain();
+    zero.gain.value = 0.0;
+
+    sourceNode.connect(workletNode);
+    workletNode.connect(zero).connect(ctx.destination);
+
+    workletNode.port.onmessage = (e) => {
+      if (!capturing) return;
+      const chunk = e.data;
+      if (!(chunk instanceof Float32Array)) return;
+      pcm.push(chunk);
+      pcmLen += chunk.length;
+      if (pcmLen >= pcmNeed) {
+        capturing = false;
+        workletNode.port.postMessage({ enabled: false });
+        const full = concatFloat32(pcm);
+        onCaptured(full);
+      }
+    };
+  }
+
+  function concatFloat32(chunks) {
+    let total = 0;
+    for (const c of chunks) total += c.length;
+    const out = new Float32Array(total);
+    let p = 0;
+    for (const c of chunks) { out.set(c, p); p += c.length; }
+    return out;
+  }
+
+  async function pingOnce() {
+    await ensureAudio();
+    if (ctx.state !== "running") await ctx.resume();
+
+    // Подготовим запись
+    pcm = [];
+    pcmLen = 0;
+
+    const sr = ctx.sampleRate;
+    const needSamples = Math.round(sr * ((PRE_MS + REC_MS) / 1000));
+    pcmNeed = needSamples;
+
+    capturing = true;
+    workletNode.port.postMessage({ enabled: true });
+
+    // Небольшая пауза перед пингом (чтобы запись успела стартануть)
+    const t0 = ctx.currentTime + (PRE_MS / 1000);
+
+    // Сгенерируем чирп как AudioBufferSource
+    const chirp = makeChirpBuffer(sr);
+    const ab = ctx.createBuffer(1, chirp.length, sr);
+    ab.copyToChannel(chirp, 0, 0);
+
+    const src = ctx.createBufferSource();
+    src.buffer = ab;
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0, t0 - 0.01);
+    gain.gain.linearRampToValueAtTime(1.0, t0);
+    // после чирпа быстро в ноль, чтобы меньше хвоста
+    const tEnd = t0 + (chirp.length / sr);
+    gain.gain.setValueAtTime(1.0, tEnd);
+    gain.gain.linearRampToValueAtTime(0.0, tEnd + 0.01);
+
+    src.connect(gain).connect(ctx.destination);
+    src.start(t0);
+
+    setStatus(`<span class="pill">Пинг</span> послал сигнал. Слушаю эхо… <span class="mono">(запись ${REC_MS} мс)</span>`);
+  }
+
+  function onCaptured(x) {
+    const sr = ctx.sampleRate;
+
+    // Убираем DC
+    let mu = 0;
+    for (let i = 0; i < x.length; i++) mu += x[i];
+    mu /= x.length;
+    for (let i = 0; i < x.length; i++) x[i] -= mu;
+
+    // Децимация
+    const y = decimateByN(x, DECIMATE);
+    const srCorr = sr / DECIMATE;
+
+    // Шаблон (децимированный) для корреляции
+    const tpl = decimateByN(makeChirpBuffer(sr), DECIMATE);
+
+    // Корреляция до 300 мс
+    const maxLag = Math.min(y.length - tpl.length - 1, Math.floor((0.30) * srCorr));
+    const corr = correlateNormalized(y, tpl, Math.max(0, maxLag));
+
+    // Пик поверхности воды
+    const peakWater = findPeakInWindow(corr, srCorr, WATER_WIN_MS);
+
+    // Если поверхности не нашли — смысла искать дно нет
+    if (!(peakWater.value > MIN_PEAK)) {
+      elDistWater.textContent = "—";
+      elDepth.textContent = "—";
+      setStatus(
+        `<span class="pill warn">Нет уверенного эха</span>
+         Пик поверхности не найден (corr=${peakWater.value.toFixed(3)}). Попробуй: тише место, громкость 100%, направить динамик на воду.`
+      );
+      return;
+    }
+
+    // Пик дна ищем позже пика воды
+    const waterMs = msFromIndex(peakWater.index, srCorr);
+    const bottomWin = [Math.max(BOTTOM_WIN_MS[0], waterMs + 10), BOTTOM_WIN_MS[1]];
+    const peakBottom = findPeakInWindow(corr, srCorr, bottomWin);
+
+    // Оценка расстояний
+    const est = estimateDistances(peakWater, peakBottom, srCorr);
+
+    elDistWater.textContent = format1(est.distToWater);
+
+    // Проверка "дно похоже на дно" — очень условная
+    let depthOk = Number.isFinite(est.depth) && peakBottom.value > (MIN_PEAK * 0.9);
+    let depthStrongEnough = peakBottom.value >= peakWater.value * BOTTOM_REL;
+
+    if (depthOk && depthStrongEnough) {
+      elDepth.textContent = format1(est.depth);
+      setStatus(
+        `<span class="pill">Окно воды</span> ${waterMs.toFixed(1)} мс (corr=${peakWater.value.toFixed(3)}) ·
+         <span class="pill">Кандидат дна</span> ${msFromIndex(peakBottom.index, srCorr).toFixed(1)} мс (corr=${peakBottom.value.toFixed(3)})
+         <div class="small">Важно: это эксперимент. При большой высоте/глубине “дно” часто не выходит в воздух — тогда значения не будет.</div>`
+      );
+    } else {
+      elDepth.textContent = "—";
+      setStatus(
+        `<span class="pill">Поверхность найдена</span> ${waterMs.toFixed(1)} мс (corr=${peakWater.value.toFixed(3)}) →
+         <span class="pill warn">Дно не уверено</span> best=${msFromIndex(peakBottom.index, srCorr).toFixed(1)} мс (corr=${peakBottom.value.toFixed(3)})
+         <div class="small">Похоже, что поздний пик — воздух/металл/шум. Для дна нужно, чтобы пик был стабильный и заметный при повторах.</div>`
+      );
+    }
+  }
+
+  // ---- UI handlers ----
+  btnStart.onclick = async () => {
+    try {
+      await ensureAudio();
+      btnStart.disabled = true;
+      btnStop.disabled = false;
+      btnPing.disabled = false;
+      setStatus(`<span class="pill">Готово</span> Нажми “Пинг (1 раз)”. Разреши микрофон, громкость на максимум.`);
+    } catch (e) {
+      setStatus(`<span class="pill warn">Ошибка</span> Не удалось получить микрофон: ${String(e)}`);
+    }
+  };
+
+  btnStop.onclick = async () => {
+    try {
+      btnStart.disabled = false;
+      btnStop.disabled = true;
+      btnPing.disabled = true;
+
+      capturing = false;
+      if (workletNode) workletNode.port.postMessage({ enabled: false });
+
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      if (ctx) {
+        await ctx.close();
+        ctx = null;
+      }
+      workletNode = null;
+      sourceNode = null;
+
+      elDistWater.textContent = "—";
+      elDepth.textContent = "—";
+      setStatus(`<span class="pill">Стоп</span> Остановлено.`);
+    } catch (e) {
+      setStatus(`<span class="pill warn">Ошибка</span> ${String(e)}`);
+    }
+  };
+
+  btnPing.onclick = async () => {
+    try {
+      btnPing.disabled = true;
+      await pingOnce();
+      // разблокируем кнопку после захвата (примерно REC_MS + немного)
+      setTimeout(() => { btnPing.disabled = false; }, REC_MS + PRE_MS + 200);
+    } catch (e) {
+      btnPing.disabled = false;
+      setStatus(`<span class="pill warn">Ошибка</span> ${String(e)}`);
+    }
+  };
+})();
+</script>
+</body>
+</html>
